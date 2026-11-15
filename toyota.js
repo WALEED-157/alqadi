@@ -131,6 +131,43 @@ window.TY = (() => {
     for (const [k, l] of Object.entries(T.lines)) if (l.ship_id === sid) delete T.lines[k];
   }
 
+  /* ---------- مطابقة الجوال مع السيرفر ----------
+     الشحنات اللي بالجوال نتأكد منها بالسيرفر:
+     - انأرشفت أو انحذفت من المدير وما وصل الجوال الخبر → تختفي
+     - ما وصلت السيرفر أصلاً (رفعها علّق) → نعيد رفعها بكراتينها وأصنافها */
+  let recAt = 0;
+  const repushed = new Set();
+  async function reconcile(force) {
+    if (!CLOUD || !window.DB.tyShipsState || !navigator.onLine) return;
+    if (!force && Date.now() - recAt < 120000) return;
+    recAt = Date.now();
+    const local = Object.values(T.ships).filter((s) => !s.deleted && !s.archived);
+    if (!local.length) return;
+    let rows;
+    try { rows = await window.DB.tyShipsState(local.map((s) => s.id)); } catch { return; }
+    const srv = new Map(rows.map((r) => [r.id, r]));
+    let gone = 0, up = 0;
+    const idle = !window.DB.getStatus().pending;            // فيه رفع معلّق؟ ننتظره قبل ما نعيد
+    for (const s of local) {
+      const r = srv.get(s.id);
+      if (r && (r.archived || r.deleted)) {
+        Object.assign(s, { archived: !!r.archived, archived_at: ms(r.archived_at), deleted: !!r.deleted });
+        dropShip(s.id); gone++;
+      } else if (!r && idle && !repushed.has(s.id) && Date.now() - (s.mt || 0) > 60000) {
+        repushed.add(s.id);
+        pushShip(s);
+        for (const c of Object.values(T.cartons)) if (c.ship_id === s.id) pushCarton(c);
+        for (const l of Object.values(T.lines)) if (l.ship_id === s.id) pushLine(l);
+        up++;
+      }
+    }
+    if (!gone && !up) return;
+    save();
+    if (up) toast(`⏫ ${up} شحنة ما كانت واصلة للسيرفر — جاري رفعها`, 3500);
+    if (state.screen === "ty") renderList();
+    if (state.screen === "home") { const n = openCount(); if (n != null) $("#hn-ty").textContent = fmt(n); }
+  }
+
   /* ---------- الأصناف (من مخزون الفرع) ---------- */
   let idx = { data: null };
   function branchIdx(b) {
@@ -954,7 +991,7 @@ window.TY = (() => {
   }
   function route(h) {
     let m;
-    if (h === "ty") { renderList(); A.show("ty"); A.runSync(); return; }
+    if (h === "ty") { renderList(); A.show("ty"); A.runSync(); reconcile(); return; }
     if (h === "tya") { if (!A.isAdmin()) return A.go("ty"); A.show("tya"); renderArchive(); return; }
     if ((m = h.match(/^tys\/([\w-]+)(?:\/([cia]))?$/))) {
       const s = shipOk(m[1]); if (!s) return A.go("ty");
