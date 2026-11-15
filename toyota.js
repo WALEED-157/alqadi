@@ -816,8 +816,17 @@ window.TY = (() => {
   const normRow = (r) => ({ ...r, archived_at: ms(r.archived_at), ship_at: ms(r.ship_at), c_at: ms(r.c_at), c_closed_at: ms(r.c_closed_at), l_at: ms(r.l_at) });
   const rowStatus = (r) => C_ST({ status: r.c_status, mismatch: r.mismatch });
 
+  // رقم الصنف بالتصدير بنفس معادلة Excel: 1351925010 → 13519-25010 · 110715002101 → 11071-50021-01
+  // (الرقم اللي فيه شرطة أصلاً يبقى مثل ما هو)
+  function partNo(n) {
+    const s = String(n || "").trim();
+    if (!s || /[-\s]/.test(s.replace(/^-/, ""))) return s;
+    const x = s.replace(/^-/, "").slice(0, 12);
+    return x.length < 10 ? x : x.length === 10 ? `${x.slice(0, 5)}-${x.slice(5)}` : `${x.slice(0, 5)}-${x.slice(5, 10)}-${x.slice(10)}`;
+  }
   async function exportRows(rows, name) {
     if (!rows.length) { toast("ما فيه بيانات"); return; }
+    rows = rows.map((r) => (r.n ? { ...r, n: partNo(r.n) } : r));
     let X;
     try { X = await A.loadXLSX(); } catch { toast("تعذّر تحميل Excel"); return; }
     const wb = X.utils.book_new(); wb.Workbook = { Views: [{ RTL: true }] };

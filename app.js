@@ -2338,10 +2338,12 @@
       const p = roundProgress(r);
       const who = [...roundCounters(r).keys()];
       const st = r.status;
+      // مكتمل وما فيه فروقات = ما يحتاج مرحلة مراجعة: يتقفل ويعتمد على طول
+      const clean = p.total > 0 && !p.review;
       const acts = st === "open"
-        ? `<button data-act="review" class="btn primary sm-btn">إنهاء الجرد ← مراجعة الفروقات</button><button data-act="report" class="btn ghost sm-btn">التقرير</button><button data-act="edit" class="btn ghost sm-btn">تعديل</button><button data-act="del" class="btn ghost danger sm-btn">حذف</button>`
+        ? `${clean ? `<button data-act="close" class="btn primary sm-btn">✓ مكتمل بدون فروقات — إغلاق واعتماد</button>` : `<button data-act="review" class="btn primary sm-btn">إنهاء الجرد ← مراجعة الفروقات (${fmt(p.review)})</button>`}<button data-act="report" class="btn ghost sm-btn">التقرير</button><button data-act="edit" class="btn ghost sm-btn">تعديل</button><button data-act="del" class="btn ghost danger sm-btn">حذف</button>`
         : st === "review"
-        ? `<button data-act="close" class="btn primary sm-btn">إغلاق واعتماد</button><button data-act="reopen" class="btn ghost sm-btn">رجوع للجرد</button><button data-act="report" class="btn ghost sm-btn">التقرير</button>`
+        ? `<button data-act="close" class="btn primary sm-btn">${p.review ? "إغلاق واعتماد" : "✓ لا توجد فروقات — إغلاق واعتماد"}</button><button data-act="reopen" class="btn ghost sm-btn">رجوع للجرد</button><button data-act="report" class="btn ghost sm-btn">التقرير</button>`
         : `<button data-act="erp" class="btn primary sm-btn">ملف النظام (Excel)</button><button data-act="excel" class="btn ghost sm-btn">التفاصيل</button><button data-act="report" class="btn ghost sm-btn">التقرير</button>`;
       return `<div class="stat-card round-admin st-${st}" data-id="${esc(r.id)}">
         <div class="sc-top"><strong>${isQuick(r) ? "⚡ " : ""}${esc(r.name || branchLabel(r.branch))}</strong><i class="badge ${st === "review" ? "b2" : st === "closed" ? "b3" : ""}">${STATUS_AR[st]}</i></div>
@@ -2390,13 +2392,14 @@
     }
     if (act === "review") {
       const p = roundProgress(r);
+      if (!p.review) return roundAction(r, "close");          // ما فيه شي يتراجع
       if (!confirm(`إنهاء الجرد والبدء بمراجعة الفروقات؟\n\nتم جرد ${p.done} من ${p.total}\nللمراجعة: ${p.review} صنف (فيه فرق أو ما انجرد)\n\nالموظفين يشوفون بس الأصناف اللي تحتاج إعادة عد.`)) return;
       return updateRound(r, { status: "review", review_at: new Date().toISOString() });
     }
     if (act === "reopen") return updateRound(r, { status: "open" });
     if (act === "close") {
       const p = roundProgress(r);
-      if (!confirm(`إغلاق واعتماد الجرد؟\n${p.review ? `⚠️ باقي ${p.review} صنف ما تأكد — بيتسجل بآخر عد (اللي ما انجرد = 0 بالرف).\n` : ""}\nبعد الإغلاق ينزل لك ملف النظام (رقم الصنف + الكمية + الموقع).`)) return;
+      if (!confirm(`إغلاق واعتماد الجرد؟\n${!p.review ? `✓ تم جرد ${p.done} صنف — كلها مطابقة.\n` : ""}${p.review ?`⚠️ باقي ${p.review} صنف ما تأكد — بيتسجل بآخر عد (اللي ما انجرد = 0 بالرف).\n` : ""}\nبعد الإغلاق ينزل لك ملف النظام (رقم الصنف + الكمية + الموقع).`)) return;
       const who = Object.fromEntries(roundCounters(r));
       updateRound(r, { status: "closed", closed_at: new Date().toISOString(),
         summary: { total: p.total, done: p.done, diff: p.diff, verified: p.verified, counters: Object.keys(who) } });
