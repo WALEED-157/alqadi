@@ -103,8 +103,29 @@
     extras.forEach(addExtraItem);
     return state.data;
   }
-  // المخزون تغيّر على السيرفر (المدير رفع تحديث) — نعيد التحميل بدون ما نخرب الشاشة
+  // المزامنة غيّرت أصناف: نحدّثها بمكانها (بدون سحب المخزون كامل ولا إعادة رسم الشاشة والموظف يجرد)
+  function patchItems(rows) {
+    const { branches, items } = state.data;
+    const bIdx = new Map(branches.map((b, i) => [b, i]));
+    if (rows.some((r) => !bIdx.has(r[2]))) return false;        // فرع جديد = سحب كامل
+    const by = new Map(items.filter((it) => !it.x).map((it) => [it.b + "|" + it.n, it]));
+    for (const r of rows) {
+      const b = bIdx.get(r[2]), it = by.get(b + "|" + r[0]);
+      if (it) { it.q = +r[3] || 0; it.r = +r[4] || 0; it.loc = r[5] || ""; it.c = r[6]; if (r[1] && r[1] !== it.name) { it.name = r[1]; it.nm = norm(r[1]); } }
+      else items.push({ i: items.length, n: r[0], name: r[1], b, q: +r[3] || 0, r: +r[4] || 0, loc: r[5] || "", c: r[6], nn: norm(r[0]), nk: numKey(r[0]), nm: norm(r[1]) });
+    }
+    return true;
+  }
+  // المخزون تغيّر على السيرفر (المدير رفع تحديث أو برنامج المزامنة) — نعيد التحميل بدون ما نخرب الشاشة
   async function reloadItems() {
+    const d = state.data && await window.DB.itemsDelta().catch(() => null);
+    if (d && patchItems(d.rows)) {
+      state.data.version = d.version;
+      if (isAdmin() && state.round) ensureMoves(state.round, true).catch(() => {});
+      if (state.screen === "branches") renderRounds();
+      else if (state.screen === "admin") renderAdmin(true);
+      return "delta";
+    }
     await loadData(true);
     if (state.screen === "inventory" && state.round) {
       const bi = state.data.branches.indexOf(state.round.branch);
@@ -176,7 +197,48 @@
   // الجرد النهائي = اللي بالرف + المحجوز، والفرق = النهائي − المتوفر
   const resv = (it) => +it.r || 0;
   const finalOf = (it, c = countOf(it)) => (c ? c.qty + resv(it) : null);
-  const diffOf = (it, c = countOf(it)) => (c ? c.qty + resv(it) - it.q : 0);
+  const diffOf = (it, c = countOf(it)) => { if (!c) return 0; const b = baseOf(it, c); return b ? c.qty + b.r - b.q : c.qty + resv(it) - it.q; };
+  /* ---- حركة بعد الجرد (الجرد والمحل مفتوح) ----
+     برنامج المزامنة يسجّل كل تغيّر بكمية صنف بفرع فيه جرد مفتوح. لو الصنف انجرد وبعدها تغيّرت كميته (بيع/حجز):
+     الفرق يتحسب على كمية النظام وقت الجرد، وملف النظام ياخذ الجرد + الحركة اللي صارت بعده */
+  const MV = new Map();                    // "رقم الفرع|رقم الصنف" → [{at, qo, qn, ro, rn}]
+  const mvLoaded = {};                     // جولة → وقت آخر تحميل
+  function baseOf(it, c) {
+    if (!MV.size || !c || it.x) return null;
+    const list = MV.get(it.b + "|" + it.n); if (!list) return null;
+    const cnt = c.entries.filter((e) => e.kind !== "fix" && +e.at), all = cnt.length ? cnt : c.entries.filter((e) => +e.at);
+    if (!all.length) return null;
+    const tc = Math.min(...all.map((e) => +e.at));
+    const after = list.filter((m) => m.at > tc);
+    if (!after.length) return null;
+    const last = after.at(-1);
+    return { q: after[0].qo, r: after[0].ro, qe: last.qn, re: last.rn, tc, list: after };
+  }
+  // الكمية للنظام: الجرد النهائي + اللي تحرك بعده (عشان الترحيل ما يرجّع البيع)
+  const sysQtyOf = (it, c) => { const b = baseOf(it, c); return b ? c.qty + b.re + b.qe - b.q : (c?.qty || 0) + resv(it); };
+  function moveNote(it, c) {
+    const b = baseOf(it, c); if (!b) return "";
+    const parts = [`المتوفر ${fmt(b.q)} ← ${fmt(b.qe)}`];
+    if (b.r !== b.re) parts.push(`المحجوز ${fmt(b.r)} ← ${fmt(b.re)}`);
+    return `⚠ تحرك بالنظام بعد جرده (${hm(b.tc)}): ${parts.join(" · ")} — أول حركة ${hm(b.list[0].at)}${b.list.length > 1 ? ` (+${b.list.length - 1})` : ""} · بيع أو حجز؟ راجع`;
+  }
+  async function ensureMoves(r, force) {
+    if (!CLOUD || !r || !state.data) return false;
+    if (!force && Date.now() - (mvLoaded[r.id] || 0) < 60000) return false;
+    const bi = state.data.branches.indexOf(r.branch); if (bi < 0) return false;
+    let rows;
+    try { rows = await window.DB.movesFor(r.branch, r.created_at || new Date(0).toISOString(), r.status === "closed" ? r.closed_at : null); }
+    catch (e) { console.warn("moves", e.message); return false; }      // قاعدة بدون update-12: كأن ما فيه حركات
+    mvLoaded[r.id] = Date.now();
+    let added = false;
+    for (const [n, at, qo, qn, ro, rn] of rows || []) {
+      const k = bi + "|" + n, list = MV.get(k) || [];
+      if (list.some((m) => m.at === +at)) continue;
+      list.push({ at: +at, qo: +qo, qn: +qn, ro: +ro, rn: +rn }); list.sort((a, b) => a.at - b.at);
+      MV.set(k, list); added = true;
+    }
+    return added;
+  }
   const branchLabel = (name) => CFG.branchLabels?.[name] || name;
 
   /* ---------- المستخدمون والصلاحيات ---------- */
@@ -683,12 +745,12 @@
     const rv = state.mode === "review";
     const cls = c?.ver ? " done ver" : rv && needsReview(it, c) ? " rv" : c ? " done" : "";
     return `<div class="trow${cls}" data-i="${it.i}">
-      <span class="t-item"><span class="t-num">${esc(it.n)}${it.x ? '<i class="xb">زائد</i>' : ""}${out ? '<i class="xb ob">خارج النطاق</i>' : ""}${c?.ver ? '<i class="xb vb">✓ مؤكد</i>' : ""}</span><span class="t-name">${esc(it.name)}</span></span>
+      <span class="t-item"><span class="t-num">${esc(it.n)}${it.x ? '<i class="xb">زائد</i>' : ""}${out ? '<i class="xb ob">خارج النطاق</i>' : ""}${c?.ver ? '<i class="xb vb">✓ مؤكد</i>' : ""}${c && !isBlind() && baseOf(it, c) ? '<i class="xb mvb">⚠ تحرك بعد الجرد</i>' : ""}</span><span class="t-name">${esc(it.name)}</span></span>
       <span class="t-loc${c && (L || "") !== (it.loc || "") ? " changed" : ""}">${esc(L || "—")}</span>
       <span class="t-q"><span class="sys">${fmt(it.q)}</span>${resv(it) ? `<span class="rsv">محجوز ${fmt(resv(it))}</span>` : ""}${c ?`<span class="cnt${diff ? " d" : ""}">${multi ? "Σ " : "جرد "}${fmt(c.qty)}</span>` : ""}${(() => {
         // المراجعة: كمية الفرق على السطر (+ زيادة / − نقص)
         if (!rv || isBlind() || c?.ver) return "";
-        const d = (c?.qty || 0) + resv(it) - it.q;
+        const d = c ? diffOf(it, c) : resv(it) - it.q;
         return d ? `<span class="dq ${d > 0 ? "p" : "m"}" dir="ltr">${d > 0 ? "+" : "−"}${fmt(Math.abs(d))}</span>` : "";
       })()}</span>
       <button class="edit-btn" aria-label="تعديل">${c
@@ -885,7 +947,7 @@
     } else {
       flushInvPend();
       const u = me();
-      const entry = { id: window.DB.uuid(), qty: n, by: u?.name, u: myId(), at: now, kind: n < 0 ? "fix" : "count", bin: binOf(it.loc) || undefined };
+      const entry = { id: window.DB.uuid(), qty: n, by: u?.name, u: myId(), at: now, kind: n < 0 ? "fix" : "count", bin: binOf(it.loc) };
       commitExtra(it);
       if (c) c.entries.push(entry); else c = state.counts[key] = { entries: [entry], note: "" };
       state.invPend = { key, it, entry, at: now };
@@ -1103,7 +1165,10 @@
   const drafts = store.get(LS_DRAFTS, {});              // "جولة|رف" → {q:{رقم: كمية}, order:[], hist:[], last}
   const saveDrafts = () => store.set(LS_DRAFTS, drafts);
   let binQtyMode = store.get("inv_qtymode", false);
-  const binOf = (loc) => { const L = cleanLoc(loc); return L.match(/^[A-Z]+[-+]?\d+/)?.[0] || L.match(/^[A-Z]+$/)?.[0] || ""; };
+  // الأصناف اللي بدون موقع (فاضي، "-"، أو أي شي ما يبدأ بحرف رف) تتجمع في «موقع» واحد اسمه بدون موقع — بطاقته آخر القائمة بعد Z
+  const NOLOC = "؟";
+  const binOf = (loc) => { const L = cleanLoc(loc); return L.match(/^[A-Z]+[-+]?\d+/)?.[0] || L.match(/^[A-Z]+$/)?.[0] || NOLOC; };
+  const binLbl = (b) => (b === NOLOC ? "بدون موقع" : b);
   const binCmp = (a, b) => {
     const pa = parseLoc(a) || { p: a, n: -1 }, pb = parseLoc(b) || { p: b, n: -1 };
     return (pa.p < pb.p ? -1 : pa.p > pb.p ? 1 : 0) || pa.n - pb.n || (a < b ? -1 : a > b ? 1 : 0);
@@ -1129,6 +1194,7 @@
     state.round = r; state.mode = "open";
     state.branch = state.data.branches.indexOf(r.branch);
     setRoundItems();
+    if (isAdmin()) ensureMoves(r).then((a) => { if (a && state.round === r && state.screen === "inventory") applyFilter(); });
   }
   // رفوف الجولة: من مواقع أصنافها بالنظام + أي رف انجرد فيه
   function roundBins(r) {
@@ -1156,7 +1222,7 @@
         }
       }
     }
-    return [...m.entries()].map(([bin, n]) => ({ bin, n })).sort((a, b) => binCmp(a.bin, b.bin));
+    return [...m.entries()].map(([bin, n]) => ({ bin, n })).sort((a, b) => (a.bin === NOLOC) - (b.bin === NOLOC) || binCmp(a.bin, b.bin));
   }
   // الكمية المعتمدة لكل صنف في رف (من الإدخالات)
   function binCommitted(r, bin) {
@@ -1207,14 +1273,14 @@
     $("#bins-list").innerHTML = bins.length ? bins.map(({ bin, n }) => {
       const s = binStatus(bin);
       if (s.st === "closed") closed++;
-      return `<button class="bin-row st-${s.st === "idle" ? "draft" : s.st || "left"}${s.appr ? " appr" : ""}" data-bin="${esc(bin)}"><b dir="ltr">${esc(bin)}</b><span>${n ? fmt(n) + " صنف بالنظام" : "بدون أصناف بالنظام"}</span><i>${binLabel(s)}</i></button>`;
+      return `<button class="bin-row st-${s.st === "idle" ? "draft" : s.st || "left"}${s.appr ? " appr" : ""}${bin === NOLOC ? " noloc" : ""}" data-bin="${esc(bin)}"><b dir="ltr">${esc(binLbl(bin))}</b><span>${n ? fmt(n) + " صنف بالنظام" : "بدون أصناف بالنظام"}</span><i>${binLabel(s)}</i></button>`;
     }).join("") : `<p class="muted pad">ما فيه مواقع بنطاق هذا الجرد — استخدم "اكتب موقع"</p>`;
     $("#bins-count").textContent = `${fmt(closed)}/${fmt(bins.length)}`;
     const bpct = bins.length ? Math.round((closed / bins.length) * 100) : 0;
     $("#bins-bar").style.width = bpct + "%";
     $("#bins-pct").textContent = bpct + "%";
     const nxt = bins.find((b) => binStatus(b.bin).st !== "closed" && binStatus(b.bin).st !== "busy");
-    $("#bins-next").textContent = nxt ? `ابدأ من ${nxt.bin} ←` : bins.length ? "✓ تم جرد جميع المواقع" : "لا توجد مواقع";
+    $("#bins-next").textContent = nxt ? `ابدأ من ${binLbl(nxt.bin)} ←` : bins.length ? "✓ تم جرد جميع المواقع" : "لا توجد مواقع";
     $("#bins-next").disabled = !nxt;
   }
   function openBin(bin) {
@@ -1270,7 +1336,7 @@
     const view = binViewing();
     const r = state.round, bin = state.binCur, d = view ? binViewData() : binDraft();
     const expected = roundItemsOf(r).filter((it) => !it.x && binOf(it.loc) === bin);
-    $("#bin-title").textContent = bin;
+    $("#bin-title").textContent = binLbl(bin);
     $("#bin-sub").textContent = view ? (binApproved() ? "🔒 معتمد" : "✓ تم الجرد") : `${fmt(expected.length)} صنف بالنظام`;
     $("#screen-bin").classList.toggle("viewing", view);
     const cb = $("#bin-close");
@@ -1313,7 +1379,7 @@
       $("#bin-empty").hidden = res.length > 0;
     } else {
       html = scanned.map((n) => { const it = itemByN(n); return it ? row(it, d.q[n]) : ""; }).join("") +
-        (expected.some((it) => !scannedSet.has(it.n)) ? `<div class="bin-sep">بالنظام في ${esc(bin)} — ما انمسحت بعد</div>` : "") +
+        (expected.some((it) => !scannedSet.has(it.n)) ? `<div class="bin-sep">${bin === NOLOC ? "بدون موقع بالنظام" : `بالنظام في ${esc(bin)}`} — ما انمسحت بعد</div>` : "") +
         expected.filter((it) => !scannedSet.has(it.n)).map((it) => row(it, 0)).join("");
       $("#bin-empty-msg").textContent = "اضرب الباركود — كل ضربة = حبة، أو ابحث عن الصنف تحت";
       $("#bin-empty-add").hidden = true;
@@ -1327,7 +1393,7 @@
       $("#bl-num").textContent = last.n; $("#bl-name").textContent = last.name;
       $("#bl-big").textContent = fmt(d.q[last.n] || 0);
       const other = !last.x && binOf(last.loc) !== bin;
-      $("#bl-tag").textContent = last.x ? "صنف زائد" : other ? `موقعه بالنظام ${binOf(last.loc) || "— بدون موقع"} · انضاف على مجموعه` : "";
+      $("#bl-tag").textContent = last.x ? "صنف زائد" : other ? `موقعه بالنظام ${binLbl(binOf(last.loc))} · انضاف على مجموعه` : "";
       $("#bl-tag").className = "bl-tag" + (last.x || other ? " w" : "");
       const tot = countOf(last)?.qty || 0;
       $("#bl-sys").textContent = `النظام ${fmt(last.q)}${resv(last) ? ` · محجوز ${fmt(resv(last))}` : ""}${tot ? ` · معتمد بكل المواقع ${fmt(tot)}` : ""}`;
@@ -1599,18 +1665,18 @@
       const here = d.q[it.n] || 0, tot = totalOf(it);
       return `<div><b dir="ltr">${esc(it.n)}</b><span>${esc(it.name)}<small class="bc-sub">نظام ${fmt(it.q)}${resv(it) ? ` · محجوز ${fmt(resv(it))}` : ""} · جرد ${fmt(tot)}${tot !== here ? ` (هنا ${fmt(here)})` : ""}${!here ? " · ما انمسح هنا" : ""}</small></span>${sign(diffOf_(it))}</div>`;
     }));
-    if (fromOther.length) html += `<h4 class="bc-h">📍 من موقع ثاني <small>(موقعه بالنظام غير ${esc(bin)})</small></h4>` + list(fromOther.map((it) =>
+    if (fromOther.length) html += `<h4 class="bc-h">📍 من موقع ثاني <small>(موقعه بالنظام غير ${esc(binLbl(bin))})</small></h4>` + list(fromOther.map((it) =>
       `<div><b dir="ltr">${esc(it.n)}</b><span>${esc(it.name)}<small class="bc-sub">موقعه <b dir="ltr">${esc(it.loc || "بدون")}</b> · هنا ${fmt(d.q[it.n])}</small></span><i class="bc-d o">${fmt(d.q[it.n])}</i></div>`));
     if (extras.length) html += `<h4 class="bc-h">➕ أصناف زائدة</h4>` + list(extras.map((it) =>
       `<div><b dir="ltr">${esc(it.n)}</b><span>${esc(it.name)}</span><i class="bc-d o">${fmt(d.q[it.n])}</i></div>`));
     if (!diffs.length && !fromOther.length && !extras.length)
       html += !expected.length && !scanned.length ? `<p class="hint">الرف فاضي — ينقفل كذا ويتسجل إنه انشاف.</p>`
         : blind ? `<p class="okc">✓ جاهز للقفل</p>` : `<p class="okc">✓ كل أصناف الموقع مطابقة</p>`;
-    $("#bc-title").textContent = `قفل الموقع ${bin}`;
+    $("#bc-title").textContent = `قفل الموقع ${binLbl(bin)}`;
     $("#bc-body").innerHTML = html;
     const next = roundBins(r).find((b) => b.bin !== bin && !["closed", "busy"].includes(binStatus(b.bin).st) && binCmp(b.bin, bin) > 0)
       || roundBins(r).find((b) => b.bin !== bin && !["closed", "busy"].includes(binStatus(b.bin).st));
-    $("#bc-next").textContent = next ? `قفل وافتح ${next.bin} ←` : "قفل — هذا آخر موقع";
+    $("#bc-next").textContent = next ? `قفل وافتح ${binLbl(next.bin)} ←` : "قفل — هذا آخر موقع";
     $("#bc-next").dataset.next = next?.bin || "";
     openOverlay("bc-backdrop");
   });
@@ -1631,7 +1697,7 @@
       c.entries.push(entry); normCount(c);
       pushEntry(it, entry);
       // الموقع يبقى الأصلي. الصنف اللي ما له موقع بالنظام ياخذ الرف اللي انوجد فيه
-      if (!hasRealLoc(it.loc) && !c.loc) { c.loc = bin; pushMeta(it, c); }
+      if (bin !== NOLOC && !hasRealLoc(it.loc) && !c.loc) { c.loc = bin; pushMeta(it, c); }
       if (!state.branchItems.includes(it)) state.branchItems.push(it);
       n++;
     }
@@ -1653,12 +1719,12 @@
     const next = $("#bc-next").dataset.next;
     commitBin(); closeOverlay("bc-backdrop");
     navigator.vibrate?.(30);
-    if (next) { toast(`✓ تم جرد الموقع ${state.binCur} — التالي ${next}`); openBin(next); }
-    else { toast(`✓ تم جرد الموقع ${state.binCur}`); binDone(); }
+    if (next) { toast(`✓ تم جرد الموقع ${binLbl(state.binCur)} — التالي ${binLbl(next)}`); openBin(next); }
+    else { toast(`✓ تم جرد الموقع ${binLbl(state.binCur)}`); binDone(); }
   });
   $("#bc-list").addEventListener("click", () => {
     commitBin(); closeOverlay("bc-backdrop");
-    toast(`✓ تم جرد الموقع ${state.binCur}`);
+    toast(`✓ تم جرد الموقع ${binLbl(state.binCur)}`);
     binDone();
   });
   function binDone() {
@@ -2132,7 +2198,7 @@
     if (touched.size || extrasChanged) saveCounts();
     if (ch.itemsChanged || state.needReload) {
       if (state.editing) state.needReload = true;
-      else { state.needReload = false; reloadItems().then(() => toast("✓ تم تحديث المخزون من الإدارة")).catch(() => {}); return; }
+      else { state.needReload = false; reloadItems().then((how) => { if (how !== "delta") toast("✓ تم تحديث المخزون من الإدارة"); }).catch(() => {}); }
     }
     if ((state.screen === "bins" || state.screen === "bin") && state.round) {
       const r = state.rounds[state.round.id];
@@ -2256,12 +2322,12 @@
   const dt = (t) => (t ? new Date(t).toLocaleString("en-GB") : "");
   function countRows(rows, blind) {
     const head = ["الجرد", "الفرع", "رقم الصنف", "اسم الصنف", "النوع", "الموقع بالنظام", "الموقع بعد الجرد",
-      ...(blind ? [] : ["المتوفر", "المحجوز"]), "الجرد (بالرف)", ...(blind ? [] : ["الجرد النهائي (+المحجوز)", "الفرق"]),
+      ...(blind ? [] : ["المتوفر", "المحجوز"]), "الجرد (بالرف)", ...(blind ? [] : ["الجرد النهائي (+المحجوز)", "الفرق", "حركة بعد الجرد", "الكمية للنظام"]),
       "تفصيل الإدخالات", "التأكيد", "ملاحظات", "الصورة", "آخر جرد بواسطة", "التاريخ"];
     const out = rows.filter(({ it }) => !it.gone).map(({ r, it, c }) => {
       const type = it.x ? "زائد (غير موجود بالنظام)" : !inRange(r, it) ? "من موقع ثاني" : !c ? "ما انجرد" : "";
       return [roundTitle(r), branchLabel(state.data.branches[it.b]), it.n, it.name, type, it.loc, c?.loc ?? "",
-        ...(blind ? [] : [it.q, it.r]), c?.qty ?? "", ...(blind ? [] : [c ? finalOf(it, c) : "", c ? diffOf(it, c) : ""]),
+        ...(blind ? [] : [it.q, it.r]), c?.qty ?? "", ...(blind ? [] : [c ? finalOf(it, c) : "", c ? diffOf(it, c) : "", c ? moveNote(it, c) : "", c ? sysQtyOf(it, c) : ""]),
         c ? c.entries.map((e) => `${e.kind === "fix" && e.qty > 0 ? "+" : ""}${e.qty} (${e.kind === "fix" ? "تصحيح " : ""}${e.by || ""})`).join(" ، ") : "",
         c?.ver ? `${c.ver.by || ""} ${dt(c.ver.at)}` : "", [c?.note, extraBinsNote(it, c)].filter(Boolean).join(" · "), /^https?:/.test(c?.photo || "") ? c.photo : "", c?.by ?? "", c ? dt(c.at) : ""];
     });
@@ -2381,6 +2447,22 @@
     pushRound(r);
     renderAdmin();
   }
+  // قبل إنهاء/إغلاق الجرد: آخر مزامنة مع مهند + كم صنف تحرك بعد جرده
+  async function syncCheck(r) {
+    if (!CLOUD) return true;
+    let seen = null;
+    try { seen = await window.DB.syncSeen(); } catch {}
+    if (!seen) return true;                                   // ما يستخدمون برنامج المزامنة (رفع إكسيل)
+    await ensureMoves(r, true);
+    const its = roundRows(r, true).filter(({ it, c }) => c && !it.x && baseOf(it, c)).length;
+    const mins = Math.max(0, Math.round((Date.now() - seen) / 60000));
+    const ago = mins < 1 ? "قبل أقل من دقيقة" : `قبل ${fmt(mins)} دقيقة`;
+    const msg = `🔄 آخر مزامنة مع مهند: ${ago} (${hm(seen)})\n` +
+      (mins > 5 ? `⚠ قديمة — أي بيع أو حجز بعدها ما راح يبان.\nاضغط «حدّث الحين» في برنامج المزامنة بالسيرفر، انتظر دقيقة وارجع.\n` : "✓ محدّثة.\n") +
+      (its ? `\n⚠ ${fmt(its)} صنف تحرك بالنظام بعد ما انجرد (بيع أو حجز) — شوف «التقرير».\n` : "") +
+      `\nتكمل؟`;
+    return confirm(msg);
+  }
   async function roundAction(r, act) {
     if (act === "report") return openReport(r);
     if (act === "edit") return isQuick(r) ? openQuick(r) : openRoundForm(r);
@@ -2390,6 +2472,7 @@
       if (!confirm(`حذف الجرد "${roundTitle(r)}"؟ ${roundProgress(r).done ? "فيه أصناف مجرودة — بتختفي من التطبيق." : ""}`)) return;
       return updateRound(r, { deleted: true });
     }
+    if ((act === "review" || act === "close") && !(await syncCheck(r))) return;
     if (act === "review") {
       const p = roundProgress(r);
       if (!p.review) return roundAction(r, "close");          // ما فيه شي يتراجع
@@ -2428,7 +2511,7 @@
     return [...g.values()].sort((a, b) => (a.p < b.p ? -1 : 1));
   }
   // أزرار الرفوف: الضغط = الرف كامل (حتى المواقع اللي بدون رقم)
-  const shelfChips = (groups) => groups.map((g) =>
+  const shelfChips = (groups, all) => (all ? `<button type="button" class="lp lp-all" data-from="" data-to=""><b>جميع الأصناف</b><small>الفرع كامل</small><small>${fmt(all.n)} صنف${all.noloc ? ` · <i class="lp-plain">${fmt(all.noloc)} بدون موقع</i>` : ""}</small></button>` : "") + groups.map((g) =>
     `<button type="button" class="lp" data-from="${esc(g.p)}" data-to="${esc(g.p)}"><b>${esc(g.p)}</b>` +
     `<small dir="ltr">${g.minS ? `${esc(g.minS)} → ${esc(g.maxS)}` : "بدون أرقام"}</small>` +
     `<small>${fmt(g.cnt)} صنف${g.plain ? ` · <i class="lp-plain">${fmt(g.plain)} بدون رقم</i>` : ""}</small></button>`).join("");
@@ -2457,7 +2540,8 @@
   }
   function renderRoundPrefixes() {
     if (!$("#rd-branch").value) { $("#rd-prefixes").innerHTML = `<p class="muted">اختر الفرع أولاً</p>`; $("#rd-preview").innerHTML = `<span class="w">⚠ اختر الفرع</span>`; return; }
-    $("#rd-prefixes").innerHTML = shelfChips(locGroups(branchItemsOf($("#rd-branch").value))) || `<p class="muted">لا توجد مواقع</p>`;
+    const bits = branchItemsOf($("#rd-branch").value);
+    $("#rd-prefixes").innerHTML = bits.length ? shelfChips(locGroups(bits), { n: bits.length, noloc: bits.filter((it) => binOf(it.loc) === NOLOC).length }) : `<p class="muted">لا توجد أصناف</p>`;
     updateRoundPreview();
   }
   function updateRoundPreview() {
@@ -2652,12 +2736,13 @@
       const pre = r.id + "|";
       for (const [k, c] of Object.entries(state.counts)) if (k.startsWith(pre)) for (const e of c.entries) entries.push({ ...e, n: k.slice(pre.length), deleted: false, kind: e.kind || "count" });
     }
+    await ensureMoves(r, true);
     state.report = buildReport(r, entries);
     $("#rp-body").innerHTML = reportHTML(state.report);
   }
   function buildReport(r, entries) {
     const rows = roundRows(r, true);
-    const s = { total: 0, done: 0, todo: 0, plus: 0, minus: 0, plusQ: 0, minusQ: 0, extra: 0, moved: 0, verified: 0, fixes: 0 };
+    const s = { total: 0, done: 0, todo: 0, plus: 0, minus: 0, plusQ: 0, minusQ: 0, extra: 0, moved: 0, verified: 0, fixes: 0, after: 0 };
     const byItem = new Map(rows.map((x) => [x.it.n, x]));
     for (const { it, c } of rows) {
       if (it.x) s.extra++;
@@ -2668,6 +2753,7 @@
         if (d > 0) { s.plus++; s.plusQ += d; } else if (d < 0) { s.minus++; s.minusQ -= d; }
         if (!it.x && c.loc != null && c.loc !== (it.loc || "")) s.moved++;
         if (c.ver) s.verified++;
+        if (!it.x && baseOf(it, c)) s.after++;
       } else if (!it.x && inRange(r, it)) s.todo++;
     }
     // الموظفين
@@ -2712,8 +2798,9 @@
       <div class="sc-nums rp-nums">
         ${box(`${fmt(s.done)}/${fmt(s.total)}`, "تم جرده")}${box(fmt(s.todo), "ما انجرد", s.todo ? "w" : "")}
         ${box(`+${fmt(s.plus)}`, `زيادة (${fmt(s.plusQ)} حبة)`, "okc")}${box(`−${fmt(s.minus)}`, `نقص (${fmt(s.minusQ)} حبة)`, "badc")}
-        ${box(fmt(s.extra), "صنف زائد")}${box(fmt(s.moved), "تغيّر موقعه")}${box(fmt(s.verified), "مؤكد بالمراجعة")}${box(fmt(s.fixes), "تصحيح بالمراجعة")}
+        ${box(fmt(s.extra), "صنف زائد")}${box(fmt(s.moved), "تغيّر موقعه")}${box(fmt(s.verified), "مؤكد بالمراجعة")}${box(fmt(s.fixes), "تصحيح بالمراجعة")}${box(fmt(s.after), "تحرك بعد الجرد", s.after ? "w" : "")}
       </div>
+      ${s.after ? `<p class="rp-mv">⚠ <b>${fmt(s.after)} صنف</b> تغيّرت كميته في مهند بعد ما انجرد (بيع أو حجز). الفرق محسوب على الكمية <b>وقت الجرد</b>، وملف النظام ياخذ الجرد + الحركة اللي صارت بعده. التفاصيل بعمود «حركة بعد الجرد» في ملف Excel.</p>` : ""}
       ${R.fastest ? `<p class="rp-badges">⚡ الأسرع: <b>${esc(R.fastest.name)}</b> (${Math.round(R.fastest.rate)} صنف/ساعة)${R.slowest && R.slowest !== R.fastest ? ` · 🐢 الأبطأ: <b>${esc(R.slowest.name)}</b> (${Math.round(R.slowest.rate)} صنف/ساعة)` : ""}</p>` : ""}
       <div class="rp-table-wrap"><table class="rp-table">
         <thead><tr><th>الموظف</th><th>أصناف</th><th>إدخالات</th><th>صنف/ساعة</th><th>بدأ</th><th>آخر عد</th><th>وقت العمل</th><th>تأخر عن الفتح</th><th>تصحيح</th><th>حذف</th><th>تأكيد</th></tr></thead>
@@ -2733,7 +2820,7 @@
       ["الجرد", roundTitle(R.r)], ["الفرع", branchLabel(R.r.branch)], ["النطاق", rangeText(R.r)], ["الحالة", STATUS_AR[R.r.status]],
       ["فُتح", dt(R.r.created_at)], ["المراجعة", dt(R.r.review_at)], ["أُغلق", dt(R.r.closed_at)], ["المدة", dur(R.duration)], [],
       ["أصناف النطاق", s.total], ["تم جرده", s.done], ["ما انجرد", s.todo], ["زيادة (أصناف)", s.plus], ["زيادة (حبات)", s.plusQ],
-      ["نقص (أصناف)", s.minus], ["نقص (حبات)", s.minusQ], ["أصناف زائدة", s.extra], ["تغيّر موقعه", s.moved], ["مؤكد بالمراجعة", s.verified], ["تصحيحات", s.fixes],
+      ["نقص (أصناف)", s.minus], ["نقص (حبات)", s.minusQ], ["أصناف زائدة", s.extra], ["تغيّر موقعه", s.moved], ["مؤكد بالمراجعة", s.verified], ["تصحيحات", s.fixes], ["تحرك بعد الجرد", s.after],
     ]);
     sum["!cols"] = [{ wch: 18 }, { wch: 30 }];
     X.utils.book_append_sheet(wb, sum, "الملخص");
@@ -2749,8 +2836,9 @@
   // ---- ملف النظام: رقم الصنف + الكمية (جرد + محجوز) + الموقع المحدث ----
   async function exportERP(r) {
     if (CLOUD) await window.DB.sync(applyChanges);
+    await ensureMoves(r, true);
     const rows = roundRows(r, true).filter(({ it }) => !it.gone);
-    const erp = rows.map(({ it, c }) => [it.n, (c?.qty || 0) + resv(it), (c?.loc ?? it.loc) || ""]);
+    const erp = rows.map(({ it, c }) => [it.n, sysQtyOf(it, c), (c?.loc ?? it.loc) || ""]);
     try {
       const X = await loadXLSX();
       const wb = X.utils.book_new();
@@ -2818,7 +2906,7 @@
         ? `<button data-ba="appr" class="btn primary sm-btn">✓ اعتماد</button><button data-ba="view" class="btn ghost sm-btn">عرض / تعديل</button><button data-ba="reopen" class="btn ghost sm-btn">إعادة فتح</button><button data-ba="del" class="btn ghost danger sm-btn">حذف</button>`
         : `<button data-ba="view" class="btn ghost sm-btn">عرض / تعديل</button><button data-ba="unappr" class="btn ghost sm-btn">إلغاء الاعتماد</button><button data-ba="del" class="btn ghost danger sm-btn">حذف</button>`;
       return `<div class="bb-row bb-${locsView}${x.k === locsHi ? " hi" : ""}" data-bk="${esc(x.k)}">
-        <div class="bb-top"><b dir="ltr">${esc(x.bin)}</b><span>${esc(roundTitle(x.r))} · ${esc(branchLabel(x.r.branch))}</span></div>
+        <div class="bb-top"><b dir="ltr">${esc(binLbl(x.bin))}</b><span>${esc(roundTitle(x.r))} · ${esc(branchLabel(x.r.branch))}</span></div>
         <small class="muted">${locsView === "prog" ? (x.stale ? "⏸ متوقف" : "⏳ قيد الجرد") : locsView === "done" ? "✓ جرده" : "🔒 جرده"} ${esc(x.s.by || "—")} · ${ago(x.s.at)}</small>
         ${locsView === "prog" ? "" : `<div class="bb-nums"><span><b>${fmt(x.done)}/${fmt(x.exp)}</b> صنف</span><span><b>${fmt(x.pcs)}</b> حبة</span>${x.n > x.done ? `<span><b>${fmt(x.n - x.done)}</b> من موقع آخر</span>` : ""}<span class="${x.diff ? "w" : "okc"}">${x.diff ? `<b>${fmt(x.diff)}</b> فرق` : "✓ مطابق"}</span></div>`}
         <div class="ra-acts">${acts}</div></div>`;
@@ -2920,13 +3008,13 @@
     if (!fresh.length) return;
     nToasted = Math.max(...fresh.map((x) => x.s.at));
     navigator.vibrate?.([40, 60, 40]);
-    toast(fresh.length === 1 ? `🔔 تم جرد الموقع ${fresh[0].bin} — ${fresh[0].s.by || ""}` : `🔔 تم جرد ${fresh.length} مواقع جديدة`, 3500);
+    toast(fresh.length === 1 ? `🔔 تم جرد الموقع ${binLbl(fresh[0].bin)} — ${fresh[0].s.by || ""}` : `🔔 تم جرد ${fresh.length} مواقع جديدة`, 3500);
   }
   function openNotifs() {
     const L = notifList();
     $("#nt-list").innerHTML = L.length ? L.map((x) => `<button class="nt-row${x.isNew ? " new" : ""}" data-nk="${esc(x.k)}">
         <span class="nt-ic">${x.s.status === "approved" ? "🔒" : "✓"}</span>
-        <span class="nt-t"><b>تم جرد الموقع <bdi dir="ltr">${esc(x.bin)}</bdi></b><small>${esc(x.s.by || "—")} · ${esc(roundTitle(x.r))} · ${ago(x.s.at)}${x.s.status === "approved" ? " · معتمد" : ""}</small></span>
+        <span class="nt-t"><b>تم جرد الموقع <bdi dir="ltr">${esc(binLbl(x.bin))}</bdi></b><small>${esc(x.s.by || "—")} · ${esc(roundTitle(x.r))} · ${ago(x.s.at)}${x.s.status === "approved" ? " · معتمد" : ""}</small></span>
         <svg class="chev" viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg></button>`).join("")
       : `<p class="muted pad">لا توجد إشعارات</p>`;
     openOverlay("notif-backdrop");
@@ -3053,7 +3141,7 @@
   function binDetail(x) {
     const r = x.open || x.closed;
     const names = r ? (r.status === "closed" && r.summary?.counters ? r.summary.counters : [...roundCounters(r).keys()]) : [];
-    return `<div class="bin-detail"><b dir="ltr">${esc(x.bin)}</b> · ${fmt(x.n)} صنف<br>${
+    return `<div class="bin-detail"><b dir="ltr">${esc(binLbl(x.bin))}</b> · ${fmt(x.n)} صنف<br>${
       x.open ? `<span class="w">جاري: ${esc(roundTitle(x.open))} (${STATUS_AR[x.open.status]}) · فُتح ${hm(Date.parse(x.open.created_at))}</span>`
       : x.closed ? `<span class="okc">انجرد: ${esc(roundTitle(x.closed))} · أُغلق ${hm(Date.parse(x.closed.closed_at))}</span>` : "ما انجرد بعد"}${
       names.length ? `<br>جرده: ${names.map(esc).join("، ")}` : ""}${
@@ -3506,7 +3594,7 @@
       if ($$(".sheet-backdrop:not([hidden])").length) state.reloadOnClose = go2; else go2();
     });
   }
-  const APP_VER = "31";
+  const APP_VER = "32";
   $("#app-ver").textContent = "الإصدار " + APP_VER;
   $("#login-ver").textContent = `${CFG.companyName} · MZ الجرد · الإصدار ${APP_VER}`;
 
@@ -3520,7 +3608,7 @@
     setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark")));
 
   // للاختبار من وحدة التحكم
-  window.__inv = { state, parseText, matchText, makeLocTest, applyFilter, allUsers, onBack, applyChanges, resolveBarcode, handleScan };
+  window.__inv = { MV, baseOf, diffOf, sysQtyOf, moveNote, patchItems, countRows, roundRows, NOLOC, binOf, roundBins, state, parseText, matchText, makeLocTest, applyFilter, allUsers, onBack, applyChanges, resolveBarcode, handleScan };
   // أدوات مشتركة لقسم بضاعة تويوتا (toyota.js)
   window.APP = { CLOUD, state, store, me, myId, isAdmin, go, show, toast, esc, fmt, norm, numKey, toEnDigits, beep, openOverlay, closeOverlay,
     openCamera, codeKey, partFromBarcode, saveLink, loadXLSX, download, today, branchLabel, runSync, applyChanges };

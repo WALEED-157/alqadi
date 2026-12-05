@@ -179,10 +179,29 @@ window.DB = (() => {
     let data;
     try { data = await q(sb.rpc("get_items"), 125000); }
     catch (e) { if (cached) { itemsVersion = cached.version; return cached; } throw e; }
-    data = { version: data.version ?? null, items: data.items || [] };
+    data = { version: data.version ?? null, base: data.base ?? null, at: data.now ?? null, items: data.items || [] };
     await idb.set(ITEMS_KEY, data).catch(() => {});
     itemsVersion = data.version;
     return data;
+  }
+
+  // سحب جزئي: الأصناف اللي غيّرتها المزامنة بس (update-12). يرجع null لو لازم سحب كامل (رفع إكسيل، أول مرة، أو قاعدة قديمة)
+  async function itemsDelta() {
+    if (!on) return null;
+    const cached = await idb.get(ITEMS_KEY);
+    if (!cached?.base || !cached.at) return null;
+    let d;
+    try { d = await q(sb.rpc("get_items_since", { p_since: new Date(Date.parse(cached.at) - 120000).toISOString() }), 30000); }
+    catch (e) { return null; }
+    if (!d || d.base !== cached.base) return null;
+    const rows = d.items || [];
+    if (rows.length > 5000) return null;                       // تغيّر كثير — السحب الكامل أسرع
+    const idx = new Map(cached.items.map((r, i) => [r[2] + "|" + r[0], i]));
+    for (const r of rows) { const i = idx.get(r[2] + "|" + r[0]); if (i == null) cached.items.push(r); else cached.items[i] = r; }
+    cached.version = d.version ?? cached.version; cached.at = d.now ?? cached.at;
+    await idb.set(ITEMS_KEY, cached).catch(() => {});
+    itemsVersion = cached.version;
+    return { version: cached.version, rows };
   }
 
   /* ---------- رفع الجرد (طابور يشتغل بدون نت) ---------- */
@@ -428,6 +447,15 @@ window.DB = (() => {
   }
   const resetCounts = () => (on ? q(sb.rpc("admin_clear", { what: "counts" })) : Promise.resolve());
   // كل إدخالات الجولة حتى المحذوفة (للتقرير): [id, n, qty, user_id, by_name, at, deleted, deleted_by, kind, updated_at]
+  // حركات النظام (بيع/حجز) بفرع فيه جرد مفتوح — يسجّلها برنامج المزامنة (update-12): [[n, at_ms, q_old, q_new, r_old, r_new]]
+  const movesFor = (branch, from, to) => (on ? q(sb.rpc("item_moves_for", { p_branch: branch, p_from: from, p_to: to || null }), 20000) : Promise.resolve([]));
+  // آخر مرة برنامج المزامنة قارن مع مهند (sync_seen كل دورة، sync_last لما يكون فيه تغيير)
+  async function syncSeen() {
+    if (!on) return null;
+    const rows = await q(sb.from("app_meta").select("key,value").in("key", ["sync_seen", "sync_last"]));
+    const t = (rows || []).map((x) => Date.parse(x.value)).filter((x) => x > 0);
+    return t.length ? Math.max(...t) : null;
+  }
   const roundEntries = (rid) => (on ? q(sb.rpc("get_round_entries", { rid }), 40000) : Promise.resolve(null));
   // بضاعة تويوتا: فحص التكرار بالسيرفر (يشمل الأرشيف)، البحث بالأرشيف، الاسترجاع
   const tyCartonInfo = (code) => q(sb.rpc("ty_carton_info", { p_code: code }), 6000);
@@ -453,7 +481,7 @@ window.DB = (() => {
     loadItems, get itemsVersion() { return itemsVersion; },
     queue, flush, pull, sync, getStatus, onStatus: (f) => listeners.add(f), resetLocalSync, pendingRounds,
     listProfiles, createUser, updateProfile, setPassword, deleteUser, normUser, loginId,
-    replaceAll, upsertItems, searchCatalog, catalogSize, resetCounts, roundEntries,
+    replaceAll, upsertItems, searchCatalog, catalogSize, resetCounts, roundEntries, movesFor, syncSeen, itemsDelta,
     tyCartonInfo, tyClaim, tySearch, tyArchivedShips, tyUnarchive, tyShipsState, uploadPhoto,
   };
 })();

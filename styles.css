@@ -1033,3 +1033,11 @@ body:not([data-screen="login"]):not([data-screen="home"]) .install-bar, body.kb 
 body:has(#install-bar:not([hidden])) .home-grid, body:has(#install-bar:not([hidden])) .login-wrap { padding-bottom: calc(100px + var(--safe-b)); }
 @keyframes ibIn { from { transform: translateY(20px); opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .install-bar { animation: none; } }
+
+/* ---------- جميع الأصناف · بدون موقع · حركة بعد الجرد ---------- */
+.lp.lp-all { border-style: solid; border-color: color-mix(in srgb, var(--primary-2) 55%, var(--line)); background: color-mix(in srgb, var(--primary-2) 9%, var(--surface)); }
+.lp.lp-all b { color: var(--primary-2); }
+.bin-row.noloc { border-style: dashed; }
+.bin-row.noloc b { direction: rtl; font-size: 15px; }
+.xb.mvb { background: var(--warn-bg); color: var(--warn); }
+.rp-mv { margin: 10px 0 0; padding: 10px 12px; border-radius: 12px; background: var(--warn-bg); color: var(--warn); font-size: 13.5px; line-height: 1.7; }
