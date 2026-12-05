@@ -3,10 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, interactive-widget=resizes-content">
-  <meta name="theme-color" content="#0f2a44">
+  <meta name="theme-color" content="#16305a">
   <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="MZ الجرد">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <title>نظام المخزون</title>
+  <title>MZ الجرد</title>
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="apple-touch-icon.png">
@@ -1049,7 +1051,16 @@
 
 <div class="toast" id="toast" hidden></div>
 
+<!-- ============ زر التثبيت (يختفي لو التطبيق مثبّت) ============ -->
+<div class="install-bar" id="install-bar" hidden>
+  <img src="icon-192.png" alt="">
+  <div class="ib-t"><b>ثبّت تطبيق MZ الجرد</b><small id="install-sub">يفتح من الشاشة الرئيسية مثل أي تطبيق — أسرع وبدون متصفح</small></div>
+  <button type="button" class="ib-go" id="install-go">تثبيت</button>
+  <button type="button" class="ib-x" id="install-x" aria-label="إغلاق">×</button>
+</div>
+
 <script src="config.js"></script>
+<script src="company.js"></script>
 <script src="vendor/supabase.js"></script>
 <script src="db.js"></script>
 <script src="app.js"></script>

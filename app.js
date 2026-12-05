@@ -257,7 +257,7 @@
   /* ---------- التنقل (بدون سجل متصفح — زر الرجوع لا يخرج من التطبيق) ---------- */
   function show(id) {
     if (id === "login" && state.screen !== "login") renderLastUser();
-    state.screen = id;
+    state.screen = id; document.body.dataset.screen = id;
     $$(".screen").forEach((s) => s.classList.toggle("active", s.id === "screen-" + id));
     window.scrollTo(0, 0);
   }
@@ -3465,6 +3465,35 @@
     clearTimeout(toastT); toastT = setTimeout(() => (t.hidden = true), ms);
   }
 
+  /* ---------- زر التثبيت: يطلع بالجوال لين يتثبّت التطبيق، وبعدها ما يطلع أبد ---------- */
+  (function () {
+    const bar = $("#install-bar"); if (!bar) return;
+    const OFF = "inv_install_off", LATER = "inv_install_later";
+    const ls = (k, v) => { try { return v === undefined ? localStorage.getItem(k) : localStorage.setItem(k, v); } catch { return null; } };
+    const standalone = () => matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
+    const muted = () => ls(OFF) === "1" || Date.now() < +(ls(LATER) || 0);
+    if (standalone()) { ls(OFF, "1"); return; }                       // فاتح من التطبيق المثبّت
+    const ios = /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+    let ev = null;
+    window.addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); ev = e; if (!muted()) bar.hidden = false; });
+    window.addEventListener("appinstalled", () => { ls(OFF, "1"); bar.hidden = true; });
+    if (ios && !muted()) { bar.hidden = false; $("#install-go").textContent = "كيف؟"; }
+    $("#install-go").addEventListener("click", async () => {
+      if (ev) {
+        const e = ev; ev = null; e.prompt();
+        const r = await e.userChoice.catch(() => null);
+        bar.hidden = true;
+        if (r && r.outcome === "accepted") ls(OFF, "1");
+        return;
+      }
+      if (ios) {
+        $("#install-sub").innerHTML = "من <b>Safari</b>: اضغط زر المشاركة <b>⬆︎</b> تحت ← <b>«إضافة إلى الشاشة الرئيسية»</b>";
+        $("#install-go").hidden = true;
+      }
+    });
+    $("#install-x").addEventListener("click", () => { bar.hidden = true; ls(LATER, String(Date.now() + 7 * 864e5)); });   // يرجع بعد أسبوع
+  })();
+
   /* ---------- PWA ---------- */
   if ("serviceWorker" in navigator && location.protocol !== "file:") {
     navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).catch(() => {});
@@ -3477,14 +3506,14 @@
       if ($$(".sheet-backdrop:not([hidden])").length) state.reloadOnClose = go2; else go2();
     });
   }
-  const APP_VER = "30";
+  const APP_VER = "31";
   $("#app-ver").textContent = "الإصدار " + APP_VER;
-  $("#login-ver").textContent = `${CFG.companyName} · الإصدار ${APP_VER}`;
+  $("#login-ver").textContent = `${CFG.companyName} · MZ الجرد · الإصدار ${APP_VER}`;
 
   /* ---------- الوضع النهاري / الليلي ---------- */
   function setTheme(t) {
     document.documentElement.dataset.theme = t;
-    document.querySelector('meta[name="theme-color"]').content = t === "dark" ? "#102236" : "#0f2a44";
+    document.querySelector('meta[name="theme-color"]').content = t === "dark" ? "#102236" : "#16305a";
     try { localStorage.setItem("inv_theme", t); } catch {}
   }
   $$(".theme-btn").forEach((b) => b.addEventListener("click", () =>

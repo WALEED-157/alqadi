@@ -262,7 +262,9 @@ window.DB = (() => {
           if (!list.length) break;
           const type = list[0].t;
           let k = 0;
-          while (k < list.length && list[k].t === type && k < 500) k++;
+          // الحذف يرسل الأرقام داخل الرابط (in.(…)): 500 رقم = رابط طويل يرفضه السيرفر وينضاع الحذف — نخليها 150
+          const max = type === "del" ? 150 : 500;
+          while (k < list.length && list[k].t === type && k < max) k++;
           const batch = list.slice(0, k);
           try {
             await runOps(type, batch);
