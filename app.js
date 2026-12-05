@@ -280,6 +280,7 @@
   const roundTest = (r) => (isQuick(r) ? null : makeLocTest({ from: r.loc_from || "", to: r.loc_to || "" }));
   const isShelf = (f, t) => /^[A-Z]+$/.test(f || "") && (!t || t === f);   // رف كامل بالحرف
   const rangeText = (r) => (isQuick(r) ? `جرد سريع · ${fmt((r.items || []).length)} صنف`
+    : r.loc_from === "؟" ? "الأصناف اللي بدون موقع"
     : isShelf(r.loc_from, r.loc_to) ? `رف ${r.loc_from} كامل`
     : r.loc_from || r.loc_to ? `${r.loc_from || "…"}${r.loc_to ? " → " + r.loc_to : "…"}` : "الفرع كامل");
   const roundTitle = (r) => r.name || `${branchLabel(r.branch)} · ${rangeText(r)}`;
@@ -624,6 +625,8 @@
   function makeLocTest(loc) {
     if (!loc || (!loc.from && !loc.to)) return null;
     const from = cleanLoc(loc.from), to = cleanLoc(loc.to);
+    // «؟» = الأصناف اللي بدون موقع (فاضي، "-"، أو أي شي ما يبدأ بحرف رف)
+    if (from === "؟") return (L) => { const u = cleanLoc(L); return !/^[A-Z]+[-+]?\d+/.test(u) && !/^[A-Z]+$/.test(u); };
     const pf = parseLoc(from), pt = parseLoc(to);
     // رف كامل بالحرف (A أو A → A): كل مواقع الرف، حتى اللي مكتوب فيها "A" بس بدون رقم
     // (ومو "AB" — الحرف لازم يطابق بالضبط، عشان F ما تجيب FR)
@@ -2514,7 +2517,8 @@
   const shelfChips = (groups, all) => (all ? `<button type="button" class="lp lp-all" data-from="" data-to=""><b>جميع الأصناف</b><small>الفرع كامل</small><small>${fmt(all.n)} صنف${all.noloc ? ` · <i class="lp-plain">${fmt(all.noloc)} بدون موقع</i>` : ""}</small></button>` : "") + groups.map((g) =>
     `<button type="button" class="lp" data-from="${esc(g.p)}" data-to="${esc(g.p)}"><b>${esc(g.p)}</b>` +
     `<small dir="ltr">${g.minS ? `${esc(g.minS)} → ${esc(g.maxS)}` : "بدون أرقام"}</small>` +
-    `<small>${fmt(g.cnt)} صنف${g.plain ? ` · <i class="lp-plain">${fmt(g.plain)} بدون رقم</i>` : ""}</small></button>`).join("");
+    `<small>${fmt(g.cnt)} صنف${g.plain ? ` · <i class="lp-plain">${fmt(g.plain)} بدون رقم</i>` : ""}</small></button>`).join("") +
+    (all ? `<button type="button" class="lp lp-noloc" data-from="؟" data-to=""${all.noloc ? "" : " disabled"}><b>بدون موقع</b><small>موقعه فاضي أو «-»</small><small>${all.noloc ? `${fmt(all.noloc)} صنف` : "ولا صنف ✓"}</small></button>` : "");
   const branchItemsOf = (bname) => { const bi = state.data.branches.indexOf(bname); return state.data.items.filter((it) => it.b === bi && !it.x && !it.gone); };
   function openRoundForm(r) {
     editingRound = r;

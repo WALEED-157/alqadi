@@ -1041,3 +1041,5 @@ body:has(#install-bar:not([hidden])) .home-grid, body:has(#install-bar:not([hidd
 .bin-row.noloc b { direction: rtl; font-size: 15px; }
 .xb.mvb { background: var(--warn-bg); color: var(--warn); }
 .rp-mv { margin: 10px 0 0; padding: 10px 12px; border-radius: 12px; background: var(--warn-bg); color: var(--warn); font-size: 13.5px; line-height: 1.7; }
+.lp.lp-noloc { border-style: dashed; } .lp.lp-noloc b { color: var(--muted); font-size: 15px; }
+.lp.lp-noloc:disabled { opacity: .55; }
